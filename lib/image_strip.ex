@@ -7,16 +7,19 @@ defmodule ImageStrip do
 
     * **JPEG:** keeps only structural segments and color/display metadata
       (`APP0` `JFIF` without embedded thumbnail, `APP2` `ICC_PROFILE`, and
-      `APP14` `Adobe` color transform), drops all other `APP0..APP15` segments
-      (EXIF, XMP, IPTC, Photoshop, `JFXX`, Canon CIFF, `MPF`, Kodak `Meta`,
-      `APP11` C2PA/JUMBF, `APP12` Ducky/PictureInfo), `COM` comments (including
-      between progressive scans), and trailing bytes after `EOI`. Non-default
-      EXIF orientation (`2..8`) is preserved in a minimal EXIF segment.
-    * **PNG:** drops `eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`, and `dSIG` chunks,
-      and any trailing bytes after `IEND`.
-    * **WebP:** drops `EXIF`, `XMP `, and non-standard `XMP\\0` chunks, clears
-      their flags in `VP8X`, updates the RIFF container size, and drops trailing
-      bytes.
+      12-byte `APP14` `Adobe` color transform), drops all other `APP0..APP15`
+      segments (EXIF, XMP, IPTC, Photoshop, `JFXX`, Canon CIFF, `MPF`, Kodak
+      `Meta`, `APP11` C2PA/JUMBF, `APP12` Ducky/PictureInfo), `COM` comments
+      (including between progressive scans), and trailing bytes after `EOI`.
+      Non-default EXIF orientation (`2..8`) is preserved in a minimal EXIF
+      segment.
+    * **PNG:** validates `IHDR`, chunk CRCs, at least one `IDAT`, and an empty
+      `IEND`, drops `eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`, and `dSIG` chunks,
+      and drops any trailing bytes after `IEND`.
+    * **WebP:** validates `VP8X`, RIFF padding, and presence of image data
+      (`VP8 `, `VP8L`, or `ANMF`), drops `EXIF`, `XMP `, and non-standard
+      `XMP\\0` chunks, clears their flags in `VP8X`, updates the RIFF container
+      size, and drops trailing bytes.
     * **GIF:** drops comment extensions, metadata application extensions (such
       as XMP), unknown extensions, and trailing bytes after the trailer
       (`0x3B`), while keeping animation controls and `NETSCAPE2.0` /
@@ -62,9 +65,10 @@ defmodule ImageStrip do
 
   ## Examples
 
-      iex> jpeg = <<0xFF, 0xD8, 0xFF, 0xFE, 0, 6, "note", 0xFF, 0xDA, 0, 2, "scan", 0xFF, 0xD9>>
+      iex> sos = <<0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, "scan", 0xFF, 0xD9>>
+      iex> jpeg = <<0xFF, 0xD8, 0xFF, 0xFE, 0, 6, "note", sos::binary>>
       iex> ImageStrip.strip(jpeg)
-      {:ok, <<0xFF, 0xD8, 0xFF, 0xDA, 0, 2, "scan", 0xFF, 0xD9>>}
+      {:ok, <<0xFF, 0xD8, sos::binary>>}
 
       iex> ImageStrip.strip("not an image")
       {:error, :unsupported_type}
@@ -83,9 +87,10 @@ defmodule ImageStrip do
 
   ## Examples
 
-      iex> jpeg = <<0xFF, 0xD8, 0xFF, 0xFE, 0, 6, "note", 0xFF, 0xDA, 0, 2, "scan", 0xFF, 0xD9>>
+      iex> sos = <<0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, "scan", 0xFF, 0xD9>>
+      iex> jpeg = <<0xFF, 0xD8, 0xFF, 0xFE, 0, 6, "note", sos::binary>>
       iex> ImageStrip.strip(jpeg, "image/jpeg")
-      {:ok, <<0xFF, 0xD8, 0xFF, 0xDA, 0, 2, "scan", 0xFF, 0xD9>>}
+      {:ok, <<0xFF, 0xD8, sos::binary>>}
 
       iex> ImageStrip.strip("<svg/>", "image/svg+xml")
       {:error, :unsupported_type}
@@ -127,18 +132,19 @@ defmodule ImageStrip do
   defp jpeg_segments(<<0xFF, 0xD9, _trailing::binary>>, acc, _oriented?),
     do: {:ok, Enum.reverse([<<0xFF, 0xD9>> | acc])}
 
-  # Start of scan: keep the SOS header and its entropy-coded data, then resume
-  # parsing markers (progressive JPEGs have multiple scans and may carry
-  # metadata between them, or trailing bytes after EOI).
-  defp jpeg_segments(<<0xFF, 0xDA, length::16, rest::binary>>, acc, oriented?)
-       when length >= 2 and byte_size(rest) >= length - 2 do
-    <<header::binary-size(^length - 2), scan_rest::binary>> = rest
+  # Start of scan: validate SOS header length (6 + 2 * Ns, 1 <= Ns <= 4), keep
+  # the SOS header and its entropy-coded data, then resume parsing markers
+  # (progressive JPEGs have multiple scans and may carry metadata between them,
+  # or trailing bytes after EOI).
+  defp jpeg_segments(<<0xFF, 0xDA, length::16, ns, rest::binary>>, acc, oriented?)
+       when ns in 1..4 and length == 6 + 2 * ns and byte_size(rest) >= length - 3 do
+    <<header_rest::binary-size(^length - 3), scan_rest::binary>> = rest
 
     case jpeg_scan(scan_rest, 0) do
       {:ok, scan_data, after_scan} ->
         jpeg_segments(
           after_scan,
-          [scan_data, <<0xFF, 0xDA, length::16, header::binary>> | acc],
+          [scan_data, <<0xFF, 0xDA, length::16, ns, header_rest::binary>> | acc],
           oriented?
         )
 
@@ -146,6 +152,12 @@ defmodule ImageStrip do
         :error
     end
   end
+
+  # Reject any malformed SOS before falling through to generic segments.
+  defp jpeg_segments(<<0xFF, 0xDA, _::binary>>, _acc, _oriented?), do: :error
+
+  # Reject byte-stuffed 0xFF 0x00 outside entropy-coded scan data.
+  defp jpeg_segments(<<0xFF, 0x00, _::binary>>, _acc, _oriented?), do: :error
 
   # Markers without length
   defp jpeg_segments(<<0xFF, marker, rest::binary>>, acc, oriented?)
@@ -165,9 +177,9 @@ defmodule ImageStrip do
   defp jpeg_segments(_data, _acc, _oriented?), do: :error
 
   # Allowlist APP0..APP15 segments: keep only JFIF (without embedded thumbnail),
-  # ICC_PROFILE (APP2), Adobe color transform (APP14), and a minimal EXIF
-  # orientation segment from the first APP1 Exif payload. Drop all other APPn
-  # segments (EXIF, XMP, IPTC, JFXX, MPF, Meta, Ducky, C2PA, etc.) and COM.
+  # ICC_PROFILE (APP2), 12-byte Adobe color transform (APP14), and a minimal
+  # EXIF orientation segment from the first APP1 Exif payload. Drop all other
+  # APPn segments (EXIF, XMP, IPTC, JFXX, MPF, Meta, Ducky, C2PA, etc.) and COM.
   defp filter_jpeg_segment(0xE0, _length, <<"JFIF", 0, header::binary-7, _::binary>>, oriented?) do
     payload = <<"JFIF", 0, header::binary, 0, 0>>
     {:keep, <<0xFF, 0xE0, byte_size(payload) + 2::16, payload::binary>>, oriented?}
@@ -183,8 +195,13 @@ defmodule ImageStrip do
   defp filter_jpeg_segment(0xE2, length, <<"ICC_PROFILE", 0, _::binary>> = payload, oriented?),
     do: {:keep, <<0xFF, 0xE2, length::16, payload::binary>>, oriented?}
 
-  defp filter_jpeg_segment(0xEE, length, <<"Adobe", 0, _::binary>> = payload, oriented?),
-    do: {:keep, <<0xFF, 0xEE, length::16, payload::binary>>, oriented?}
+  defp filter_jpeg_segment(
+         0xEE,
+         14,
+         <<"Adobe", _version::16, _flags0::16, _flags1::16, _transform::8>> = payload,
+         oriented?
+       ),
+       do: {:keep, <<0xFF, 0xEE, 14::16, payload::binary>>, oriented?}
 
   defp filter_jpeg_segment(marker, _length, _payload, oriented?)
        when marker in 0xE0..0xEF or marker == 0xFE,
@@ -252,23 +269,32 @@ defmodule ImageStrip do
   defp orientation(_tiff), do: nil
 
   defp ifd_orientation(tiff, ifd, endian) when byte_size(tiff) >= ifd + 2 do
-    <<_::binary-size(^ifd), count::binary-2, entries::binary>> = tiff
-    count = uint16(count, endian)
+    <<_::binary-size(^ifd), count_bin::binary-2, entries::binary>> = tiff
+    count = uint16(count_bin, endian)
 
-    entries
-    |> binary_part(0, min(count * 12, div(byte_size(entries), 12) * 12))
-    |> chunk_every(12)
-    |> Enum.find_value(fn <<tag::binary-2, type::binary-2, _count::binary-4, value::binary-2,
-                            _::binary-2>> ->
-      if uint16(tag, endian) == 0x0112 and uint16(type, endian) == 3,
-        do: uint16(value, endian)
-    end)
+    if byte_size(entries) >= count * 12 do
+      entries
+      |> binary_part(0, count * 12)
+      |> chunk_every(12)
+      |> Enum.find_value(&orientation_entry(&1, endian))
+    end
   end
 
   defp ifd_orientation(_tiff, _ifd, _endian), do: nil
 
+  defp orientation_entry(
+         <<tag::binary-2, type::binary-2, count::binary-4, value::binary-2, _::binary-2>>,
+         endian
+       ) do
+    if uint16(tag, endian) == 0x0112 and uint16(type, endian) == 3 and uint32(count, endian) == 1,
+      do: uint16(value, endian)
+  end
+
   defp uint16(<<value::little-16>>, :little), do: value
   defp uint16(<<value::big-16>>, :big), do: value
+
+  defp uint32(<<value::little-32>>, :little), do: value
+  defp uint32(<<value::big-32>>, :big), do: value
 
   defp chunk_every(<<>>, _size), do: []
 
@@ -281,39 +307,59 @@ defmodule ImageStrip do
 
   @png_dropped ["eXIf", "tEXt", "zTXt", "iTXt", "tIME", "dSIG"]
 
-  defp strip_png(<<@png_signature, rest::binary>>) do
-    case png_chunks(rest, []) do
-      {:ok, iodata} -> {:ok, IO.iodata_to_binary([@png_signature | iodata])}
-      :error -> {:error, :unsupported_type}
+  defp strip_png(<<@png_signature, 13::32, "IHDR", ihdr::binary-13, crc::32, rest::binary>>) do
+    if :erlang.crc32(["IHDR", ihdr]) == crc do
+      first = <<13::32, "IHDR", ihdr::binary, crc::32>>
+
+      case png_chunks(rest, [first], false) do
+        {:ok, iodata} -> {:ok, IO.iodata_to_binary([@png_signature | iodata])}
+        :error -> {:error, :unsupported_type}
+      end
+    else
+      {:error, :unsupported_type}
     end
   end
 
   defp strip_png(_data), do: {:error, :unsupported_type}
 
-  defp png_chunks(<<length::32, type::binary-4, rest::binary>>, acc)
+  defp png_chunks(<<length::32, type::binary-4, rest::binary>>, acc, seen_idat?)
        when byte_size(rest) >= length + 4 do
-    <<data::binary-size(^length), crc::binary-4, rest::binary>> = rest
-    chunk = <<length::32, type::binary, data::binary, crc::binary>>
+    <<data::binary-size(^length), crc::32, rest::binary>> = rest
 
-    cond do
-      # Anything after the end is dropped
-      type == "IEND" -> {:ok, Enum.reverse([chunk | acc])}
-      type in @png_dropped -> png_chunks(rest, acc)
-      true -> png_chunks(rest, [chunk | acc])
+    if :erlang.crc32([type, data]) == crc do
+      handle_png_chunk(type, length, data, crc, rest, acc, seen_idat?)
+    else
+      :error
     end
   end
 
-  defp png_chunks(_data, _acc), do: :error
+  defp png_chunks(_data, _acc, _seen_idat?), do: :error
+
+  # Anything after a valid empty IEND is dropped.
+  defp handle_png_chunk("IEND", 0, <<>>, crc, _rest, acc, true),
+    do: {:ok, Enum.reverse([<<0::32, "IEND", crc::32>> | acc])}
+
+  defp handle_png_chunk("IEND", _length, _data, _crc, _rest, _acc, _seen_idat?), do: :error
+
+  defp handle_png_chunk(type, _length, _data, _crc, rest, acc, seen_idat?)
+       when type in @png_dropped,
+       do: png_chunks(rest, acc, seen_idat?)
+
+  defp handle_png_chunk(type, length, data, crc, rest, acc, seen_idat?) do
+    chunk = <<length::32, type::binary, data::binary, crc::32>>
+    png_chunks(rest, [chunk | acc], seen_idat? or type == "IDAT")
+  end
 
   ## WebP
 
   @webp_dropped ["EXIF", "XMP ", <<"XMP", 0>>]
+  @webp_image_chunks ["VP8 ", "VP8L"]
   # The EXIF and XMP flags of VP8X
   @vp8x_metadata 0x08 ||| 0x04
 
   defp strip_webp(<<"RIFF", size::little-32, "WEBP", rest::binary>>)
        when size >= 4 and byte_size(rest) >= size - 4 do
-    case webp_chunks(binary_part(rest, 0, size - 4), []) do
+    case webp_chunks(binary_part(rest, 0, size - 4), [], false) do
       {:ok, iodata} ->
         body = IO.iodata_to_binary(iodata)
         {:ok, <<"RIFF", byte_size(body) + 4::little-32, "WEBP", body::binary>>}
@@ -325,29 +371,77 @@ defmodule ImageStrip do
 
   defp strip_webp(_data), do: {:error, :unsupported_type}
 
-  defp webp_chunks(<<>>, acc), do: {:ok, Enum.reverse(acc)}
+  defp webp_chunks(<<>>, acc, true), do: {:ok, Enum.reverse(acc)}
+  defp webp_chunks(<<>>, _acc, false), do: :error
 
-  defp webp_chunks(<<fourcc::binary-4, length::little-32, rest::binary>>, acc)
+  defp webp_chunks(<<fourcc::binary-4, length::little-32, rest::binary>>, acc, has_image?)
        when byte_size(rest) >= length do
     <<data::binary-size(^length), rest::binary>> = rest
-    padding = if rem(length, 2) == 1 and byte_size(rest) > 0, do: 1, else: 0
-    <<_::binary-size(^padding), rest::binary>> = rest
 
-    if fourcc in @webp_dropped do
-      webp_chunks(rest, acc)
-    else
-      data = if fourcc == "VP8X", do: clear_vp8x_flags(data), else: data
-      pad = if rem(length, 2) == 1, do: <<0>>, else: <<>>
-      webp_chunks(rest, [[fourcc, <<length::little-32>>, data, pad] | acc])
+    with {:ok, pad, rest} <- consume_riff_padding(length, rest) do
+      handle_webp_chunk(fourcc, length, data, pad, rest, acc, has_image?)
     end
   end
 
-  defp webp_chunks(_data, _acc), do: :error
+  defp webp_chunks(_data, _acc, _has_image?), do: :error
 
-  defp clear_vp8x_flags(<<flags, rest::binary>>),
-    do: <<flags &&& bnot(@vp8x_metadata) &&& 0xFF, rest::binary>>
+  defp consume_riff_padding(length, rest) when rem(length, 2) == 0, do: {:ok, <<>>, rest}
+  defp consume_riff_padding(_length, <<0, rest::binary>>), do: {:ok, <<0>>, rest}
+  defp consume_riff_padding(_length, _rest), do: :error
 
-  defp clear_vp8x_flags(data), do: data
+  defp handle_webp_chunk(fourcc, _length, _data, _pad, rest, acc, has_image?)
+       when fourcc in @webp_dropped,
+       do: webp_chunks(rest, acc, has_image?)
+
+  defp handle_webp_chunk("VP8X", 10, <<flags, rest_vp8x::binary-9>>, pad, rest, acc, has_image?) do
+    cleaned = <<flags &&& bnot(@vp8x_metadata) &&& 0xFF, rest_vp8x::binary>>
+    webp_chunks(rest, [["VP8X", <<10::little-32>>, cleaned, pad] | acc], has_image?)
+  end
+
+  defp handle_webp_chunk("VP8X", _length, _data, _pad, _rest, _acc, _has_image?), do: :error
+
+  defp handle_webp_chunk(
+         "ANMF",
+         length,
+         <<_header::binary-16, sub::binary>> = data,
+         pad,
+         rest,
+         acc,
+         _has_image?
+       ) do
+    if webp_subchunks_have_image?(sub, false) do
+      webp_chunks(rest, [["ANMF", <<length::little-32>>, data, pad] | acc], true)
+    else
+      :error
+    end
+  end
+
+  defp handle_webp_chunk("ANMF", _length, _data, _pad, _rest, _acc, _has_image?), do: :error
+
+  defp handle_webp_chunk(fourcc, length, data, pad, rest, acc, has_image?) do
+    has_image? = has_image? or fourcc in @webp_image_chunks
+    webp_chunks(rest, [[fourcc, <<length::little-32>>, data, pad] | acc], has_image?)
+  end
+
+  defp webp_subchunks_have_image?(<<>>, has_image?), do: has_image?
+
+  defp webp_subchunks_have_image?(
+         <<fourcc::binary-4, length::little-32, rest::binary>>,
+         has_image?
+       )
+       when byte_size(rest) >= length do
+    <<_data::binary-size(^length), rest::binary>> = rest
+
+    case consume_riff_padding(length, rest) do
+      {:ok, _pad, rest} ->
+        webp_subchunks_have_image?(rest, has_image? or fourcc in @webp_image_chunks)
+
+      :error ->
+        false
+    end
+  end
+
+  defp webp_subchunks_have_image?(_data, _has_image?), do: false
 
   ## GIF
 
@@ -403,7 +497,7 @@ defmodule ImageStrip do
     end
   end
 
-  # Application extension: keep animation loop extensions only, drop XMP and others.
+  # Application extension: fixed 11-byte header, keep animation loop extensions only.
   defp gif_blocks(<<0x21, 0xFF, 11, app_id::binary-11, rest::binary>>, acc) do
     case gif_sub_blocks(rest, []) do
       {:ok, sub_iodata, rest} ->
@@ -421,16 +515,30 @@ defmodule ImageStrip do
     end
   end
 
-  # Graphic Control (0xF9) and Plain Text (0x01) extensions: kept.
-  defp gif_blocks(<<0x21, label, rest::binary>>, acc) when label in [0xF9, 0x01] do
+  defp gif_blocks(<<0x21, 0xFF, _::binary>>, _acc), do: :error
+
+  # Graphic Control extension: fixed 4-byte block followed by terminator 0x00.
+  defp gif_blocks(<<0x21, 0xF9, 4, gce::binary-4, 0, rest::binary>>, acc),
+    do: gif_blocks(rest, [<<0x21, 0xF9, 4, gce::binary, 0>> | acc])
+
+  defp gif_blocks(<<0x21, 0xF9, _::binary>>, _acc), do: :error
+
+  # Plain Text extension: fixed 12-byte header followed by sub-blocks.
+  defp gif_blocks(<<0x21, 0x01, 12, pte::binary-12, rest::binary>>, acc) do
     case gif_sub_blocks(rest, []) do
-      {:ok, sub_iodata, rest} -> gif_blocks(rest, [sub_iodata, <<0x21, label>> | acc])
-      :error -> :error
+      {:ok, sub_iodata, rest} ->
+        gif_blocks(rest, [sub_iodata, pte, <<0x21, 0x01, 12>> | acc])
+
+      :error ->
+        :error
     end
   end
 
+  defp gif_blocks(<<0x21, 0x01, _::binary>>, _acc), do: :error
+
   # Other unknown extensions: dropped.
-  defp gif_blocks(<<0x21, _label, rest::binary>>, acc) do
+  defp gif_blocks(<<0x21, label, rest::binary>>, acc)
+       when label not in [0xFE, 0xFF, 0xF9, 0x01] do
     case gif_sub_blocks(rest, []) do
       {:ok, _dropped, rest} -> gif_blocks(rest, acc)
       :error -> :error
