@@ -5,14 +5,18 @@ defmodule ImageStrip do
   `ImageStrip` removes metadata segments and chunks in memory without decoding
   or re-encoding pixels:
 
-    * **JPEG:** drops `APP1` (EXIF, XMP), `APP13` (IPTC, Photoshop), `COM`
-      comments (including between progressive scans), and trailing bytes after
-      `EOI`. Non-default EXIF orientation (`2..8`) is preserved in a minimal EXIF
-      segment.
-    * **PNG:** drops `eXIf`, `tEXt`, `zTXt`, `iTXt`, and `tIME` chunks, and any
-      trailing bytes after `IEND`.
-    * **WebP:** drops `EXIF` and `XMP ` chunks, clears their flags in `VP8X`,
-      updates the RIFF container size, and drops trailing bytes.
+    * **JPEG:** keeps only structural segments and color/display metadata
+      (`APP0` `JFIF` without embedded thumbnail, `APP2` `ICC_PROFILE`, and
+      `APP14` `Adobe` color transform), drops all other `APP0..APP15` segments
+      (EXIF, XMP, IPTC, Photoshop, `JFXX`, Canon CIFF, `MPF`, Kodak `Meta`,
+      `APP11` C2PA/JUMBF, `APP12` Ducky/PictureInfo), `COM` comments (including
+      between progressive scans), and trailing bytes after `EOI`. Non-default
+      EXIF orientation (`2..8`) is preserved in a minimal EXIF segment.
+    * **PNG:** drops `eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`, and `dSIG` chunks,
+      and any trailing bytes after `IEND`.
+    * **WebP:** drops `EXIF`, `XMP `, and non-standard `XMP\\0` chunks, clears
+      their flags in `VP8X`, updates the RIFF container size, and drops trailing
+      bytes.
     * **GIF:** drops comment extensions, metadata application extensions (such
       as XMP), unknown extensions, and trailing bytes after the trailer
       (`0x3B`), while keeping animation controls and `NETSCAPE2.0` /
@@ -95,9 +99,6 @@ defmodule ImageStrip do
 
   ## JPEG
 
-  # APP1 (EXIF, XMP), APP13 (IPTC), COM
-  @jpeg_dropped [0xE1, 0xED, 0xFE]
-
   defp strip_jpeg(<<0xFF, 0xD8, rest::binary>>) do
     case jpeg_segments(rest, [], false) do
       {:ok, iodata} -> {:ok, IO.iodata_to_binary([<<0xFF, 0xD8>> | iodata])}
@@ -155,20 +156,42 @@ defmodule ImageStrip do
        when length >= 2 and byte_size(rest) >= length - 2 do
     <<payload::binary-size(^length - 2), rest::binary>> = rest
 
-    cond do
-      marker == 0xE1 and not oriented? and match?(<<"Exif", 0, 0, _::binary>>, payload) ->
-        <<"Exif", 0, 0, tiff::binary>> = payload
-        jpeg_segments(rest, [orientation_segment(tiff) | acc], true)
-
-      marker in @jpeg_dropped ->
-        jpeg_segments(rest, acc, oriented?)
-
-      true ->
-        jpeg_segments(rest, [<<0xFF, marker, length::16, payload::binary>> | acc], oriented?)
+    case filter_jpeg_segment(marker, length, payload, oriented?) do
+      {:keep, segment, oriented?} -> jpeg_segments(rest, [segment | acc], oriented?)
+      {:drop, oriented?} -> jpeg_segments(rest, acc, oriented?)
     end
   end
 
   defp jpeg_segments(_data, _acc, _oriented?), do: :error
+
+  # Allowlist APP0..APP15 segments: keep only JFIF (without embedded thumbnail),
+  # ICC_PROFILE (APP2), Adobe color transform (APP14), and a minimal EXIF
+  # orientation segment from the first APP1 Exif payload. Drop all other APPn
+  # segments (EXIF, XMP, IPTC, JFXX, MPF, Meta, Ducky, C2PA, etc.) and COM.
+  defp filter_jpeg_segment(0xE0, _length, <<"JFIF", 0, header::binary-7, _::binary>>, oriented?) do
+    payload = <<"JFIF", 0, header::binary, 0, 0>>
+    {:keep, <<0xFF, 0xE0, byte_size(payload) + 2::16, payload::binary>>, oriented?}
+  end
+
+  defp filter_jpeg_segment(0xE1, _length, <<"Exif", 0, 0, tiff::binary>>, false) do
+    case orientation_segment(tiff) do
+      [] -> {:drop, true}
+      segment -> {:keep, segment, true}
+    end
+  end
+
+  defp filter_jpeg_segment(0xE2, length, <<"ICC_PROFILE", 0, _::binary>> = payload, oriented?),
+    do: {:keep, <<0xFF, 0xE2, length::16, payload::binary>>, oriented?}
+
+  defp filter_jpeg_segment(0xEE, length, <<"Adobe", 0, _::binary>> = payload, oriented?),
+    do: {:keep, <<0xFF, 0xEE, length::16, payload::binary>>, oriented?}
+
+  defp filter_jpeg_segment(marker, _length, _payload, oriented?)
+       when marker in 0xE0..0xEF or marker == 0xFE,
+       do: {:drop, oriented?}
+
+  defp filter_jpeg_segment(marker, length, payload, oriented?),
+    do: {:keep, <<0xFF, marker, length::16, payload::binary>>, oriented?}
 
   # Finds the next non-stuffed, non-restart marker ending an entropy scan.
   defp jpeg_scan(data, pos) when pos < byte_size(data) do
@@ -256,7 +279,7 @@ defmodule ImageStrip do
 
   ## PNG
 
-  @png_dropped ["eXIf", "tEXt", "zTXt", "iTXt", "tIME"]
+  @png_dropped ["eXIf", "tEXt", "zTXt", "iTXt", "tIME", "dSIG"]
 
   defp strip_png(<<@png_signature, rest::binary>>) do
     case png_chunks(rest, []) do
@@ -284,7 +307,7 @@ defmodule ImageStrip do
 
   ## WebP
 
-  @webp_dropped ["EXIF", "XMP "]
+  @webp_dropped ["EXIF", "XMP ", <<"XMP", 0>>]
   # The EXIF and XMP flags of VP8X
   @vp8x_metadata 0x08 ||| 0x04
 
