@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "fr-FR"
+
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  path_filters:
+    - "!mix.lock"
+    - "!test/fixtures/**"
+
+  path_instructions:
+    - path: "lib/**/*.ex"
+      instructions: |
+        - Vérifier les idiomes Elixir, les `@spec`, les tuples `{:ok, _} | {:error, _}`,
+          et l'absence totale de dépendance runtime externe.
+        - Vérifier la sécurité du parsing binaire : refuser toute structure
+          tronquée ou malformée (ne jamais laisser passer de métadonnées),
+          éviter les copies quadratiques sur les entrées malveillantes (ex. runs
+          de 0xFF en JPEG), et vérifier les tailles/offsets avant `binary_part/3`.
+    - path: "test/**/*.exs"
+      instructions: |
+        - Vérifier la couverture des cas limites (fichiers tronqués, octets après
+          fin d'image, JPEG progressifs, orientation EXIF, formats refusés).
+
+chat:
+  auto_reply: true
